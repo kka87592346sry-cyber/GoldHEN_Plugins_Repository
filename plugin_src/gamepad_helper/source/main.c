@@ -1,8 +1,9 @@
-// turbo (連打) plugin + 画面通知メニュー — gamepad_helper (jocover) の構造をベースにした改造版
-// L1+R1+タッチパッド : メニューの開閉
-// メニュー中 : 上下=項目選択 / 左右=値変更 （ゲームには入力が届かない）
-// L3+R3 : 連打オン/オフ（メニュー外）
-// ※未コンパイル・未テスト。メニューは画面左上の通知ポップアップで表示します。
+// turbo (連打) plugin + 通知メニュー v2.01
+// L1+R1+OPTIONS : メニューの開閉
+// メニュー中 : 上下=項目選択 / 左右=値変更 (ゲームには入力が届かない)
+// L3+R3 : 連打オン/オフ (メニュー外)
+// 起動後の最初の入力時に "loaded" 通知が出ます (出なければ通知かフックの問題)
+// ※未コンパイル・未テスト
 
 #include "plugin_common.h"
 #include "Common.h"
@@ -11,12 +12,13 @@
 #include "pad.h"
 #include <stdarg.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 attr_public const char* g_pluginName = "turbo";
 attr_public const char* g_pluginDesc = "Turbo (rapid fire) with notification menu";
 attr_public const char* g_pluginAuth = "turbo";
-attr_public u32 g_pluginVersion = 0x00000200;  // 2.00
+attr_public u32 g_pluginVersion = 0x00000201;
 
 HOOK_INIT(scePadRead);
 HOOK_INIT(scePadReadState);
@@ -25,11 +27,10 @@ Patcher* scePadReadExtPatcher;
 Patcher* scePadReadStateExtPatcher;
 
 // ===== 設定 =====
-#define MENU_COMBO   (SCE_PAD_BUTTON_L1 | SCE_PAD_BUTTON_R1 | SCE_PAD_BUTTON_TOUCH_PAD)
+#define MENU_COMBO   (SCE_PAD_BUTTON_L1 | SCE_PAD_BUTTON_R1 | SCE_PAD_BUTTON_OPTIONS)
 #define TOGGLE_COMBO (SCE_PAD_BUTTON_L3 | SCE_PAD_BUTTON_R3)
 // ================
 
-// ---- 通知 (画面にポップアップ) ----
 typedef struct {
     int type; int reqId; int priority; int msgId; int targetId; int userId;
     int unk1; int unk2; int appId; int errorNum; int unk3;
@@ -38,7 +39,6 @@ typedef struct {
     char iconImageUri[1024];
     char unk[1024];
 } TurboNotifyReq;
-
 
 static void turbo_notify(const char* fmt, ...) {
     TurboNotifyReq req;
@@ -54,7 +54,6 @@ static void turbo_notify(const char* fmt, ...) {
     sceKernelSendNotificationRequest(0, (void*)&req, sizeof(req), 0);
 }
 
-// ---- 設定値 ----
 typedef struct { uint32_t bit; const char* name; } BtnEntry;
 static const BtnEntry k_buttons[] = {
     {SCE_PAD_BUTTON_CROSS, "CROSS"},   {SCE_PAD_BUTTON_CIRCLE, "CIRCLE"},
@@ -64,16 +63,41 @@ static const BtnEntry k_buttons[] = {
 };
 #define BTN_COUNT ((int)(sizeof(k_buttons) / sizeof(k_buttons[0])))
 
-static int  g_btnIndex = 0;     // 連打するボタン
-static int  g_frames = 2;       // 押す/離すの長さ（入力回数）1〜6。小さいほど速い
+static int  g_btnIndex = 0;
+static int  g_frames = 2;       // 1〜6 (小さいほど速い)
 static bool g_turboOn = false;
 
+static bool g_greeted = false;
 static bool g_menuOpen = false;
 static int  g_menuSel = 0;      // 0=ボタン 1=速さ 2=オン/オフ
 static bool g_menuComboHeld = false;
 static bool g_toggleHeld = false;
 static uint32_t g_prev = 0;
 static uint32_t g_frame = 0;
+
+
+// ---- /data/GoldHEN/turbo.ini の読み込み (turbo_config.html で作成) ----
+static void load_config(void) {
+    FILE* f = fopen("/data/GoldHEN/turbo.ini", "r");
+    if (!f) return;
+    char line[64];
+    while (fgets(line, sizeof(line), f)) {
+        if (strncmp(line, "button=", 7) == 0) {
+            for (int i = 0; i < BTN_COUNT; i++) {
+                if (strncmp(line + 7, k_buttons[i].name, strlen(k_buttons[i].name)) == 0) {
+                    g_btnIndex = i;
+                    break;
+                }
+            }
+        } else if (strncmp(line, "speed=", 6) == 0) {
+            int v = atoi(line + 6);
+            if (v >= 1 && v <= 6) g_frames = v;
+        } else if (strncmp(line, "turbo=", 6) == 0) {
+            g_turboOn = (atoi(line + 6) != 0);
+        }
+    }
+    fclose(f);
+}
 
 static void show_item(void) {
     if (g_menuSel == 0) {
@@ -112,7 +136,11 @@ static void turbo_apply(ScePadData* pData) {
     uint32_t pressed = b & ~g_prev;
     g_prev = b;
 
-    // メニュー開閉
+    if (!g_greeted) {
+        g_greeted = true;
+        turbo_notify("[Turbo] loaded  L1+R1+OPTIONS=menu  L3+R3=turbo");
+    }
+
     bool menuCombo = (b & MENU_COMBO) == MENU_COMBO;
     if (menuCombo && !g_menuComboHeld) {
         g_menuOpen = !g_menuOpen;
@@ -125,13 +153,17 @@ static void turbo_apply(ScePadData* pData) {
     }
     g_menuComboHeld = menuCombo;
 
+    // 開閉コマンド自体はゲームに渡さない
+    if (menuCombo) {
+        pData->buttons &= ~MENU_COMBO;
+    }
+
     if (g_menuOpen) {
         if (!menuCombo) menu_input(pressed);
-        pData->buttons = 0;   // メニュー中はゲームに入力を渡さない
+        pData->buttons = 0;
         return;
     }
 
-    // L3+R3 で連打オン/オフ
     bool toggle = (b & TOGGLE_COMBO) == TOGGLE_COMBO;
     if (toggle && !g_toggleHeld) {
         g_turboOn = !g_turboOn;
@@ -152,9 +184,7 @@ static void turbo_apply(ScePadData* pData) {
 }
 
 int32_t scePadRead_hook(int32_t handle, ScePadData* pData, int32_t num) {
-    int ret = 0;
-    ret = scePadReadExt(handle, pData, num);
-
+    int ret = scePadReadExt(handle, pData, num);
     if (ret <= 0) {
         return ret;
     }
@@ -165,9 +195,7 @@ int32_t scePadRead_hook(int32_t handle, ScePadData* pData, int32_t num) {
 }
 
 int32_t scePadReadState_hook(int32_t handle, ScePadData* pData) {
-    int ret = 0;
-    ret = scePadReadStateExt(handle, pData);
-
+    int ret = scePadReadStateExt(handle, pData);
     if (ret) {
         return ret;
     }
@@ -178,6 +206,7 @@ int32_t scePadReadState_hook(int32_t handle, ScePadData* pData) {
 s32 attr_public plugin_load(s32 argc, const char* argv[]) {
     final_printf("[GoldHEN] <%s\\Ver.0x%08x> %s\n", g_pluginName, g_pluginVersion, __func__);
     boot_ver();
+    load_config();
 
     char module[256];
     snprintf(module, 256, "/%s/common/lib/%s", sceKernelGetFsSandboxRandomWord(), "libScePad.sprx");
