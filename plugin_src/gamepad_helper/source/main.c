@@ -39,7 +39,6 @@ typedef struct {
     char unk[1024];
 } TurboNotifyReq;
 
-extern int sceKernelSendNotificationRequest(int device, TurboNotifyReq* req, size_t size, int blocking);
 
 static void turbo_notify(const char* fmt, ...) {
     TurboNotifyReq req;
@@ -52,7 +51,7 @@ static void turbo_notify(const char* fmt, ...) {
     va_start(ap, fmt);
     vsnprintf(req.message, sizeof(req.message), fmt, ap);
     va_end(ap);
-    sceKernelSendNotificationRequest(0, &req, sizeof(req), 0);
+    sceKernelSendNotificationRequest(0, (void*)&req, sizeof(req), 0);
 }
 
 // ---- 設定値 ----
