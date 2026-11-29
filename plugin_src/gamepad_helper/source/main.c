@@ -1,7 +1,7 @@
 // turbo (連打) plugin + 通知メニュー v2.01
-// L1+R1+OPTIONS : メニューの開閉
+// L3+R3 : メニューの開閉
 // メニュー中 : 上下=項目選択 / 左右=値変更 (ゲームには入力が届かない)
-// L3+R3 : 連打オン/オフ (メニュー外)
+// L1+R1+L3 : 連打オン/オフ (メニュー外)
 // 起動後の最初の入力時に "loaded" 通知が出ます (出なければ通知かフックの問題)
 // ※未コンパイル・未テスト
 
@@ -27,8 +27,8 @@ Patcher* scePadReadExtPatcher;
 Patcher* scePadReadStateExtPatcher;
 
 // ===== 設定 =====
-#define MENU_COMBO   (SCE_PAD_BUTTON_L1 | SCE_PAD_BUTTON_R1 | SCE_PAD_BUTTON_OPTIONS)
-#define TOGGLE_COMBO (SCE_PAD_BUTTON_L3 | SCE_PAD_BUTTON_R3)
+#define MENU_COMBO   (SCE_PAD_BUTTON_L3 | SCE_PAD_BUTTON_R3)
+#define TOGGLE_COMBO (SCE_PAD_BUTTON_L1 | SCE_PAD_BUTTON_R1 | SCE_PAD_BUTTON_L3)
 // ================
 
 typedef struct {
@@ -138,7 +138,7 @@ static void turbo_apply(ScePadData* pData) {
 
     if (!g_greeted) {
         g_greeted = true;
-        turbo_notify("[Turbo] loaded  L1+R1+OPTIONS=menu  L3+R3=turbo");
+        turbo_notify("[Turbo] loaded  L3+R3=menu  L1+R1+L3=turbo");
     }
 
     bool menuCombo = (b & MENU_COMBO) == MENU_COMBO;
