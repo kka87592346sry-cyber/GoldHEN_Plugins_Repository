@@ -3,6 +3,7 @@
 // メニュー中 : 上下=項目選択 / 左右=値変更 (ゲームには入力が届かない)
 // L3+R3 : 連打オン/オフ (メニュー外)
 // 起動後の最初の入力時に "loaded" 通知が出ます (出なければ通知かフックの問題)
+// 段階1: メニューを開くと、画面左上に赤い四角を描く確認版 (linearバッファのみ)
 // ※未コンパイル・未テスト
 
 #include "plugin_common.h"
@@ -22,6 +23,8 @@ attr_public u32 g_pluginVersion = 0x00000201;
 
 HOOK_INIT(scePadRead);
 HOOK_INIT(scePadReadState);
+HOOK_INIT(sceVideoOutRegisterBuffers);
+HOOK_INIT(sceVideoOutSubmitFlip);
 
 Patcher* scePadReadExtPatcher;
 Patcher* scePadReadStateExtPatcher;
@@ -63,7 +66,7 @@ static const BtnEntry k_buttons[] = {
 };
 #define BTN_COUNT ((int)(sizeof(k_buttons) / sizeof(k_buttons[0])))
 
-static int  g_btnIndex = 0;
+static int  g_btnIndex = 5;      // 5 = R1 (連打するボタン)
 static int  g_frames = 2;       // 1〜6 (小さいほど速い)
 static bool g_turboOn = false;
 
@@ -203,6 +206,71 @@ int32_t scePadReadState_hook(int32_t handle, ScePadData* pData) {
     return ret;
 }
 
+
+// ---- 画面描画 (段階1: 隅に四角を描く確認版) ----
+int32_t sceVideoOutRegisterBuffers(int32_t handle, int32_t startIndex, void* const* addresses, int32_t bufferNum, const void* attribute);
+int32_t sceVideoOutSubmitFlip(int32_t handle, int32_t bufferIndex, uint32_t flipMode, int64_t flipArg);
+
+typedef struct {
+    int32_t  pixelFormat;
+    int32_t  tilingMode;     // 0=tile(崩れる) 1=linear(描ける)
+    int32_t  aspectRatio;
+    uint32_t width;
+    uint32_t height;
+    uint32_t pitchInPixel;
+    uint32_t option;
+    uint32_t reserved0;
+    uint64_t reserved1;
+} TurboVideoAttr;
+
+#define MAX_FB 16
+static void*    g_fb[MAX_FB];
+static int      g_fbCount = 0;
+static int      g_fbStart = 0;
+static uint32_t g_fbW = 0, g_fbH = 0, g_fbPitch = 0;
+static int32_t  g_fbTiling = -1;
+static int32_t  g_fbFormat = 0;
+static bool     g_flipSeen = false;
+
+int32_t sceVideoOutRegisterBuffers_hook(int32_t handle, int32_t startIndex, void* const* addresses, int32_t bufferNum, const void* attribute) {
+    int32_t ret = HOOK_CONTINUE(sceVideoOutRegisterBuffers, int32_t (*)(int32_t, int32_t, void* const*, int32_t, const void*),
+                                handle, startIndex, addresses, bufferNum, attribute);
+    if (ret == 0 && attribute && addresses) {
+        const TurboVideoAttr* a = (const TurboVideoAttr*)attribute;
+        g_fbStart = startIndex;
+        g_fbCount = bufferNum > MAX_FB ? MAX_FB : bufferNum;
+        for (int i = 0; i < g_fbCount; i++) g_fb[i] = addresses[i];
+        g_fbW = a->width; g_fbH = a->height; g_fbPitch = a->pitchInPixel;
+        g_fbTiling = a->tilingMode; g_fbFormat = a->pixelFormat;
+        turbo_notify("[Turbo draw] buffers=%d %ux%u pitch=%u tiling=%d fmt=0x%x",
+                     g_fbCount, g_fbW, g_fbH, g_fbPitch, g_fbTiling, g_fbFormat);
+    }
+    return ret;
+}
+
+static void draw_test_square(void* fb) {
+    if (!fb || g_fbTiling != 1 || g_fbPitch == 0) return;   // linearのときだけ描く
+    uint32_t* px = (uint32_t*)fb;
+    for (uint32_t y = 20; y < 84 && y < g_fbH; y++) {
+        for (uint32_t x = 20; x < 84 && x < g_fbW; x++) {
+            px[y * g_fbPitch + x] = 0xFFFF0000;   // 赤 (形式により色は変わる)
+        }
+    }
+}
+
+int32_t sceVideoOutSubmitFlip_hook(int32_t handle, int32_t bufferIndex, uint32_t flipMode, int64_t flipArg) {
+    if (!g_flipSeen) {
+        g_flipSeen = true;
+        turbo_notify("[Turbo draw] SubmitFlip is used");
+    }
+    if (g_menuOpen) {
+        int idx = bufferIndex - g_fbStart;
+        if (idx >= 0 && idx < g_fbCount) draw_test_square(g_fb[idx]);
+    }
+    return HOOK_CONTINUE(sceVideoOutSubmitFlip, int32_t (*)(int32_t, int32_t, uint32_t, int64_t),
+                         handle, bufferIndex, flipMode, flipArg);
+}
+
 s32 attr_public plugin_load(s32 argc, const char* argv[]) {
     final_printf("[GoldHEN] <%s\\Ver.0x%08x> %s\n", g_pluginName, g_pluginVersion, __func__);
     boot_ver();
@@ -226,6 +294,8 @@ s32 attr_public plugin_load(s32 argc, const char* argv[]) {
 
     HOOK32(scePadRead);
     HOOK32(scePadReadState);
+    HOOK32(sceVideoOutRegisterBuffers);
+    HOOK32(sceVideoOutSubmitFlip);
 
     return 0;
 }
@@ -234,6 +304,8 @@ s32 attr_public plugin_unload(s32 argc, const char* argv[]) {
     final_printf("[GoldHEN] <%s\\Ver.0x%08x> %s\n", g_pluginName, g_pluginVersion, __func__);
     UNHOOK(scePadRead);
     UNHOOK(scePadReadState);
+    UNHOOK(sceVideoOutRegisterBuffers);
+    UNHOOK(sceVideoOutSubmitFlip);
 
     Patcher_Destroy(scePadReadExtPatcher);
     Patcher_Destroy(scePadReadStateExtPatcher);
