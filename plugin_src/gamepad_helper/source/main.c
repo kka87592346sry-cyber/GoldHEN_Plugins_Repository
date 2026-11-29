@@ -4,6 +4,8 @@
 // L1+R1+L3 : 連打オン/オフ (メニュー外)
 // 起動後の最初の入力時に "loaded" 通知が出ます (出なければ通知かフックの問題)
 // L3を単独でクリック: ループ開始/停止 = 四角を押しっぱなし + 10分ごとにスティックを 前 → 後ろ → 前 ...
+// 毎時マクロ(メニュー5/5 または turbo.ini の hourly=1 でオン):
+//   1時間に1回 OPTIONS → 30秒後 L1 → 上5秒押し → 2秒後 下 → 丸 → 2分後 三角
 // ※未コンパイル・未テスト
 
 #include "plugin_common.h"
@@ -31,6 +33,7 @@ Patcher* scePadReadStateExtPatcher;
 #define MENU_COMBO   (SCE_PAD_BUTTON_L3 | SCE_PAD_BUTTON_R3)
 #define LOOP_INTERVAL_US 600000000ULL   // 10分
 #define LOOP_NUDGE_US    500000ULL      // スティックを倒す長さ 0.5秒
+#define HOUR_INTERVAL_US 3600000000ULL  // 1時間
 #define TOGGLE_COMBO (SCE_PAD_BUTTON_L1 | SCE_PAD_BUTTON_R1 | SCE_PAD_BUTTON_L3)
 // ================
 
@@ -82,6 +85,28 @@ static bool g_loopForward = true;    // 次に倒す向き
 static bool g_l3Down = false;
 static bool g_l3Tainted = false;
 
+// ---- 毎時マクロ ----
+#define TAP_US 200000ULL                 // ボタン1回押す長さ 0.2秒
+#define SEC_US 1000000ULL
+typedef struct { uint32_t buttons; uint64_t us; } MacroStep;
+static const MacroStep k_macro[] = {
+    {SCE_PAD_BUTTON_OPTIONS,  TAP_US},        // オプションボタン
+    {0,                       30 * SEC_US},   // 30秒待つ
+    {SCE_PAD_BUTTON_L1,       TAP_US},        // L1
+    {SCE_PAD_BUTTON_UP,       5 * SEC_US},    // 十字キー上を5秒押す
+    {0,                       2 * SEC_US},    // 2秒待つ
+    {SCE_PAD_BUTTON_DOWN,     TAP_US},        // 十字キー下を1回
+    {0,                       TAP_US},
+    {SCE_PAD_BUTTON_CIRCLE,   TAP_US},        // 丸
+    {0,                       120 * SEC_US},  // 2分待つ
+    {SCE_PAD_BUTTON_TRIANGLE, TAP_US},        // 三角
+};
+#define MACRO_COUNT ((int)(sizeof(k_macro) / sizeof(k_macro[0])))
+static bool     g_hourOn = false;
+static int      g_mStep = -1;            // -1 = 待機中
+static uint64_t g_mStepEnd = 0;
+static uint64_t g_mNext = 0;
+
 uint64_t sceKernelGetProcessTime(void);
 
 static void loop_set(bool on) {
@@ -90,6 +115,13 @@ static void loop_set(bool on) {
     g_loopForward = true;
     g_loopNext = on ? sceKernelGetProcessTime() + LOOP_INTERVAL_US : 0;
     turbo_notify("[Turbo] loop %s", on ? "START (SQUARE hold, stick every 10min)" : "STOP");
+}
+
+static void macro_set(bool on) {
+    g_hourOn = on;
+    g_mStep = -1;
+    g_mNext = 0;   // 最初の入力時から1時間後に初回実行
+    turbo_notify("[Turbo] hourly macro %s", on ? "ON (every 1h)" : "OFF");
 }
 
 static uint32_t g_prev = 0;
@@ -117,6 +149,8 @@ static void load_config(void) {
             if (g_loopOn) g_loopNext = 0;   // 最初の入力時に開始
         } else if (strncmp(line, "turbo=", 6) == 0) {
             g_turboOn = (atoi(line + 6) != 0);
+        } else if (strncmp(line, "hourly=", 7) == 0) {
+            g_hourOn = (atoi(line + 7) != 0);
         }
     }
     fclose(f);
@@ -124,19 +158,21 @@ static void load_config(void) {
 
 static void show_item(void) {
     if (g_menuSel == 0) {
-        turbo_notify("[Turbo menu] 1/4 Button: %s  (Up/Down=item Left/Right=change)", k_buttons[g_btnIndex].name);
+        turbo_notify("[Turbo menu] 1/5 Button: %s  (Up/Down=item Left/Right=change)", k_buttons[g_btnIndex].name);
     } else if (g_menuSel == 1) {
-        turbo_notify("[Turbo menu] 2/4 Speed: %d  (1=fast 6=slow)", g_frames);
+        turbo_notify("[Turbo menu] 2/5 Speed: %d  (1=fast 6=slow)", g_frames);
     } else if (g_menuSel == 2) {
-        turbo_notify("[Turbo menu] 3/4 Turbo: %s", g_turboOn ? "ON" : "OFF");
+        turbo_notify("[Turbo menu] 3/5 Turbo: %s", g_turboOn ? "ON" : "OFF");
+    } else if (g_menuSel == 3) {
+        turbo_notify("[Turbo menu] 4/5 Loop (L3 click): %s", g_loopOn ? "ON" : "OFF");
     } else {
-        turbo_notify("[Turbo menu] 4/4 Loop (L3 click): %s", g_loopOn ? "ON" : "OFF");
+        turbo_notify("[Turbo menu] 5/5 Hourly macro: %s", g_hourOn ? "ON" : "OFF");
     }
 }
 
 static void menu_input(uint32_t pressed) {
-    if (pressed & SCE_PAD_BUTTON_UP)   { g_menuSel = (g_menuSel + 3) % 4; show_item(); }
-    if (pressed & SCE_PAD_BUTTON_DOWN) { g_menuSel = (g_menuSel + 1) % 4; show_item(); }
+    if (pressed & SCE_PAD_BUTTON_UP)   { g_menuSel = (g_menuSel + 4) % 5; show_item(); }
+    if (pressed & SCE_PAD_BUTTON_DOWN) { g_menuSel = (g_menuSel + 1) % 5; show_item(); }
 
     int dir = 0;
     if (pressed & SCE_PAD_BUTTON_RIGHT) dir = 1;
@@ -152,8 +188,10 @@ static void menu_input(uint32_t pressed) {
     } else if (g_menuSel == 2) {
         g_turboOn = !g_turboOn;
         g_frame = 0;
-    } else {
+    } else if (g_menuSel == 3) {
         loop_set(!g_loopOn);
+    } else {
+        macro_set(!g_hourOn);
     }
     show_item();
 }
@@ -179,6 +217,26 @@ static void loop_apply(ScePadData* pData) {
             g_loopNext = t + LOOP_INTERVAL_US;
         }
     }
+}
+
+// ---- 毎時マクロ: OPTIONS → 30秒後 L1 → 上5秒 → 2秒後 下 → 丸 → 2分後 三角 ----
+static void macro_apply(ScePadData* pData) {
+    if (!g_hourOn) return;
+    uint64_t t = sceKernelGetProcessTime();
+    if (g_mNext == 0) g_mNext = t + HOUR_INTERVAL_US;
+
+    if (g_mStep < 0) {
+        if (t < g_mNext) return;
+        g_mStep = 0;
+        g_mStepEnd = t + k_macro[0].us;
+        g_mNext = t + HOUR_INTERVAL_US;   // 次回は開始から1時間後
+    }
+    while (g_mStep >= 0 && t >= g_mStepEnd) {
+        g_mStep++;
+        if (g_mStep >= MACRO_COUNT) { g_mStep = -1; break; }
+        g_mStepEnd += k_macro[g_mStep].us;
+    }
+    if (g_mStep >= 0) pData->buttons |= k_macro[g_mStep].buttons;
 }
 
 static void turbo_apply(ScePadData* pData) {
@@ -238,6 +296,7 @@ static void turbo_apply(ScePadData* pData) {
     g_toggleHeld = toggle;
 
     loop_apply(pData);
+    macro_apply(pData);
 
     if (!g_turboOn) return;
 
