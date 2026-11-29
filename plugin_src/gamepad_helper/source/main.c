@@ -3,6 +3,7 @@
 // メニュー中 : 上下=項目選択 / 左右=値変更 (ゲームには入力が届かない)
 // L1+R1+L3 : 連打オン/オフ (メニュー外)
 // 起動後の最初の入力時に "loaded" 通知が出ます (出なければ通知かフックの問題)
+// L3を単独でクリック: ループ開始/停止 = 四角を押しっぱなし + 10分ごとにスティックを 前 → 後ろ → 前 ...
 // ※未コンパイル・未テスト
 
 #include "plugin_common.h"
@@ -28,6 +29,8 @@ Patcher* scePadReadStateExtPatcher;
 
 // ===== 設定 =====
 #define MENU_COMBO   (SCE_PAD_BUTTON_L3 | SCE_PAD_BUTTON_R3)
+#define LOOP_INTERVAL_US 600000000ULL   // 10分
+#define LOOP_NUDGE_US    500000ULL      // スティックを倒す長さ 0.5秒
 #define TOGGLE_COMBO (SCE_PAD_BUTTON_L1 | SCE_PAD_BUTTON_R1 | SCE_PAD_BUTTON_L3)
 // ================
 
@@ -72,6 +75,23 @@ static bool g_menuOpen = false;
 static int  g_menuSel = 0;      // 0=ボタン 1=速さ 2=オン/オフ
 static bool g_menuComboHeld = false;
 static bool g_toggleHeld = false;
+static bool g_loopOn = false;        // ループ (四角長押し + 10分ごとに前/後ろ)
+static uint64_t g_loopNext = 0;
+static uint64_t g_loopNudgeEnd = 0;
+static bool g_loopForward = true;    // 次に倒す向き
+static bool g_l3Down = false;
+static bool g_l3Tainted = false;
+
+uint64_t sceKernelGetProcessTime(void);
+
+static void loop_set(bool on) {
+    g_loopOn = on;
+    g_loopNudgeEnd = 0;
+    g_loopForward = true;
+    g_loopNext = on ? sceKernelGetProcessTime() + LOOP_INTERVAL_US : 0;
+    turbo_notify("[Turbo] loop %s", on ? "START (SQUARE hold, stick every 10min)" : "STOP");
+}
+
 static uint32_t g_prev = 0;
 static uint32_t g_frame = 0;
 
@@ -92,6 +112,9 @@ static void load_config(void) {
         } else if (strncmp(line, "speed=", 6) == 0) {
             int v = atoi(line + 6);
             if (v >= 1 && v <= 6) g_frames = v;
+        } else if (strncmp(line, "loop=", 5) == 0) {
+            g_loopOn = (atoi(line + 5) != 0);
+            if (g_loopOn) g_loopNext = 0;   // 最初の入力時に開始
         } else if (strncmp(line, "turbo=", 6) == 0) {
             g_turboOn = (atoi(line + 6) != 0);
         }
@@ -101,17 +124,19 @@ static void load_config(void) {
 
 static void show_item(void) {
     if (g_menuSel == 0) {
-        turbo_notify("[Turbo menu] 1/3 Button: %s  (Up/Down=item Left/Right=change)", k_buttons[g_btnIndex].name);
+        turbo_notify("[Turbo menu] 1/4 Button: %s  (Up/Down=item Left/Right=change)", k_buttons[g_btnIndex].name);
     } else if (g_menuSel == 1) {
-        turbo_notify("[Turbo menu] 2/3 Speed: %d  (1=fast 6=slow)", g_frames);
+        turbo_notify("[Turbo menu] 2/4 Speed: %d  (1=fast 6=slow)", g_frames);
+    } else if (g_menuSel == 2) {
+        turbo_notify("[Turbo menu] 3/4 Turbo: %s", g_turboOn ? "ON" : "OFF");
     } else {
-        turbo_notify("[Turbo menu] 3/3 Turbo: %s", g_turboOn ? "ON" : "OFF");
+        turbo_notify("[Turbo menu] 4/4 Loop (L3 click): %s", g_loopOn ? "ON" : "OFF");
     }
 }
 
 static void menu_input(uint32_t pressed) {
-    if (pressed & SCE_PAD_BUTTON_UP)   { g_menuSel = (g_menuSel + 2) % 3; show_item(); }
-    if (pressed & SCE_PAD_BUTTON_DOWN) { g_menuSel = (g_menuSel + 1) % 3; show_item(); }
+    if (pressed & SCE_PAD_BUTTON_UP)   { g_menuSel = (g_menuSel + 3) % 4; show_item(); }
+    if (pressed & SCE_PAD_BUTTON_DOWN) { g_menuSel = (g_menuSel + 1) % 4; show_item(); }
 
     int dir = 0;
     if (pressed & SCE_PAD_BUTTON_RIGHT) dir = 1;
@@ -124,11 +149,36 @@ static void menu_input(uint32_t pressed) {
         g_frames += dir;
         if (g_frames < 1) g_frames = 1;
         if (g_frames > 6) g_frames = 6;
-    } else {
+    } else if (g_menuSel == 2) {
         g_turboOn = !g_turboOn;
         g_frame = 0;
+    } else {
+        loop_set(!g_loopOn);
     }
     show_item();
+}
+
+
+// ---- ループ: 四角を押しっぱなし + 10分ごとに スティックを 前 → 後ろ → 前 ... ----
+static void loop_apply(ScePadData* pData) {
+    if (!g_loopOn) return;
+    uint64_t t = sceKernelGetProcessTime();
+    if (g_loopNext == 0) g_loopNext = t + LOOP_INTERVAL_US;
+
+    pData->buttons |= SCE_PAD_BUTTON_SQUARE;
+
+    if (g_loopNudgeEnd == 0 && t >= g_loopNext) {
+        g_loopNudgeEnd = t + LOOP_NUDGE_US;
+    }
+    if (g_loopNudgeEnd != 0) {
+        if (t < g_loopNudgeEnd) {
+            pData->leftStick.y = g_loopForward ? 0 : 255;   // 0=前(上) 255=後ろ(下)
+        } else {
+            g_loopNudgeEnd = 0;
+            g_loopForward = !g_loopForward;
+            g_loopNext = t + LOOP_INTERVAL_US;
+        }
+    }
 }
 
 static void turbo_apply(ScePadData* pData) {
@@ -158,6 +208,21 @@ static void turbo_apply(ScePadData* pData) {
         pData->buttons &= ~MENU_COMBO;
     }
 
+    // L3を単独でクリック(離したとき)でループのオン/オフ
+    {
+        bool l3 = (b & SCE_PAD_BUTTON_L3) != 0;
+        bool other = (b & (SCE_PAD_BUTTON_R3 | SCE_PAD_BUTTON_L1 | SCE_PAD_BUTTON_R1)) != 0;
+        if (l3 && !g_l3Down) {
+            g_l3Down = true;
+            g_l3Tainted = other;
+        } else if (l3 && g_l3Down) {
+            if (other) g_l3Tainted = true;
+        } else if (!l3 && g_l3Down) {
+            g_l3Down = false;
+            if (!g_l3Tainted && !g_menuOpen) loop_set(!g_loopOn);
+        }
+    }
+
     if (g_menuOpen) {
         if (!menuCombo) menu_input(pressed);
         pData->buttons = 0;
@@ -171,6 +236,8 @@ static void turbo_apply(ScePadData* pData) {
         turbo_notify("[Turbo] %s (%s)", g_turboOn ? "ON" : "OFF", k_buttons[g_btnIndex].name);
     }
     g_toggleHeld = toggle;
+
+    loop_apply(pData);
 
     if (!g_turboOn) return;
 
