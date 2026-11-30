@@ -11,6 +11,7 @@
 //   2. g_items[] に1行足す (MI_TOGGLE / MI_INT / MI_LIST)
 //   3. 動きは pad_apply() の中に書く
 //
+// ImGui 版: メニューを開くと左上に ImGui のパネルを描く。必要な追加ファイルは imgui_files/ を参照
 // ※未コンパイル・未テスト
 
 #include "plugin_common.h"
@@ -30,6 +31,8 @@ attr_public u32 g_pluginVersion = 0x00000300;
 
 HOOK_INIT(scePadRead);
 HOOK_INIT(scePadReadState);
+HOOK_INIT(sceVideoOutRegisterBuffers);
+HOOK_INIT(sceVideoOutSubmitFlip);
 
 Patcher* scePadReadExtPatcher;
 Patcher* scePadReadStateExtPatcher;
@@ -69,8 +72,12 @@ static void notify_raw(const char* fmt, ...) {
     sceKernelSendNotificationRequest(0, (void*)&req, sizeof(req), 0);
 }
 
+// 状態通知 (loop START/STOP, turbo ON/OFF など) を出すか。メニュー項目 "Status notices" で切り替え
+static int v_notice = 1;
+
 // 状態通知用: 0.2秒以内の連続は出さない (出しすぎ防止)
 static void notify_info(const char* msg) {
+    if (!v_notice) return;
     static uint64_t last = 0;
     uint64_t now = sceKernelGetProcessTime();
     if (last != 0 && now - last < 200000ULL) return;
@@ -138,13 +145,17 @@ static const MenuItem g_items[] = {
     {"Turbo speed",    MI_INT,    &v_speed, 1,   6,    0,            0},
     {"Turbo",          MI_TOGGLE, &v_turbo, 0,   1,    k_onOff,      on_turbo},
     {"Loop (L3 click)",MI_TOGGLE, &v_loop,  0,   1,    k_onOff,      on_loop},
+    {"Status notices", MI_TOGGLE, &v_notice,0,   1,    k_onOff,      0},
 };
 #define ITEM_COUNT ((int)(sizeof(g_items) / sizeof(g_items[0])))
 
 static bool g_menuOpen = false;
 static int  g_menuSel = 0;
 
-static void menu_show(void) {
+static bool     g_menuDirty = false;
+static uint64_t g_menuLastDraw = 0;
+
+static void menu_draw(void) {
     const MenuItem* it = &g_items[g_menuSel];
     char val[32];
     if (it->type == MI_INT) {
@@ -154,6 +165,18 @@ static void menu_show(void) {
     }
     notify_raw("[MOD] %d/%d %s: %s  (Up/Down=item Left/Right=change)",
                g_menuSel + 1, ITEM_COUNT, it->name, val);
+}
+
+// 表示の予約。実際の表示は menu_flush() が 0.25秒に1回までにまとめて出す
+static void menu_show(void) { g_menuDirty = true; }
+
+static void menu_flush(void) {
+    if (!g_menuDirty) return;
+    uint64_t now = sceKernelGetProcessTime();
+    if (g_menuLastDraw != 0 && now - g_menuLastDraw < 250000ULL) return;
+    g_menuDirty = false;
+    g_menuLastDraw = now;
+    menu_draw();
 }
 
 static void menu_input(uint32_t pressed) {
@@ -205,6 +228,8 @@ static void load_config(void) {
             if (v >= 1 && v <= 6) v_speed = v;
         } else if (strncmp(line, "turbo=", 6) == 0) {
             v_turbo = (atoi(line + 6) != 0);
+        } else if (strncmp(line, "notice=", 7) == 0) {
+            v_notice = (atoi(line + 7) != 0);
         } else if (strncmp(line, "loop=", 5) == 0) {
             v_loop = (atoi(line + 5) != 0);   // 最初の入力時に開始
         }
@@ -264,7 +289,7 @@ static void turbo_core(ScePadData* pData) {
 
     if (!g_greeted) {
         g_greeted = true;
-        notify_info("[MOD] loaded  L3+R3=menu  L3 click=loop");
+        notify_raw("[MOD] loaded  L3+R3=menu  L3 click=loop");
     }
 
     // メニュー開閉 (0.5秒以内の連続切り替えは無視)
@@ -302,6 +327,7 @@ static void turbo_core(ScePadData* pData) {
     // メニュー中はゲームに入力を渡さない
     if (g_menuOpen) {
         if (!menuCombo) menu_input(pressed);
+        menu_flush();
         pData->buttons = 0;
         return;
     }
@@ -360,6 +386,117 @@ int32_t scePadReadState_hook(int32_t handle, ScePadData* pData) {
     return ret;
 }
 
+
+// ---------------------------------------------------------------
+// 画面に直接描くメニュー (段階1: 文字なしのパネル表示)
+//   ・メニューを開くと、左上にパネルが出る
+//   ・行ごとに、選択中は明るい色。ON/OFFは 緑/赤 の四角。数値は棒の長さ
+//   ・バッファが linear のときだけ描く (tile のときは通知で知らせる)
+// ---------------------------------------------------------------
+int32_t sceVideoOutRegisterBuffers(int32_t handle, int32_t startIndex, void* const* addresses, int32_t bufferNum, const void* attribute);
+int32_t sceVideoOutSubmitFlip(int32_t handle, int32_t bufferIndex, uint32_t flipMode, int64_t flipArg);
+
+typedef struct {
+    int32_t  pixelFormat;
+    int32_t  tilingMode;     // 0=tile(描けない) 1=linear(描ける)
+    int32_t  aspectRatio;
+    uint32_t width;
+    uint32_t height;
+    uint32_t pitchInPixel;
+    uint32_t option;
+    uint32_t reserved0;
+    uint64_t reserved1;
+} TurboVideoAttr;
+
+#define MAX_FB 16
+static void*    g_fb[MAX_FB];
+static int      g_fbCount = 0;
+static int      g_fbStart = 0;
+static uint32_t g_fbW = 0, g_fbH = 0, g_fbPitch = 0;
+static int32_t  g_fbTiling = -1;
+static int32_t  g_fbFormat = 0;
+static bool     g_flipSeen = false;
+static bool     g_tileWarned = false;
+
+static uint32_t rgb(uint8_t r, uint8_t g, uint8_t b) {
+    if (g_fbFormat == (int32_t)0x80002200) {      // A8B8G8R8
+        return 0xFF000000u | ((uint32_t)b << 16) | ((uint32_t)g << 8) | r;
+    }
+    return 0xFF000000u | ((uint32_t)r << 16) | ((uint32_t)g << 8) | b;   // A8R8G8B8
+}
+
+static void fill_rect(uint32_t* px, int x0, int y0, int w, int h, uint32_t c) {
+    for (int y = y0; y < y0 + h; y++) {
+        if (y < 0 || (uint32_t)y >= g_fbH) continue;
+        for (int x = x0; x < x0 + w; x++) {
+            if (x < 0 || (uint32_t)x >= g_fbW) continue;
+            px[(uint32_t)y * g_fbPitch + (uint32_t)x] = c;
+        }
+    }
+}
+
+// ImGui で描く (overlay_imgui.cpp)。パネルを CPU で描いて画面バッファにコピーする
+void overlay_draw(void* fb, uint32_t pitch, int format, int x, int y, int count,
+                  const char* const* names, const char* const* vals, const int* frac, int sel);
+
+static void draw_menu(void* fb) {
+    if (!fb || g_fbPitch == 0) return;
+    if (g_fbTiling != 1) {
+        if (!g_tileWarned) {
+            g_tileWarned = true;
+            notify_raw("[MOD] screen is tiled (tiling=%d): cannot draw", g_fbTiling);
+        }
+        return;
+    }
+    const char* names[ITEM_COUNT];
+    const char* vals[ITEM_COUNT];
+    int frac[ITEM_COUNT];
+    static char buf[ITEM_COUNT][24];
+    for (int i = 0; i < ITEM_COUNT; i++) {
+        const MenuItem* it = &g_items[i];
+        int v = *it->value;
+        names[i] = it->name;
+        if (it->type == MI_INT) {
+            snprintf(buf[i], sizeof(buf[i]), "%d", v);
+            vals[i] = buf[i];
+            frac[i] = 100 * (v - it->min + 1) / (it->max - it->min + 1);
+        } else {
+            vals[i] = it->labels[v];
+            frac[i] = -1;
+        }
+    }
+    overlay_draw(fb, g_fbPitch, g_fbFormat, 40, 40, ITEM_COUNT, names, vals, frac, g_menuSel);
+}
+
+int32_t sceVideoOutRegisterBuffers_hook(int32_t handle, int32_t startIndex, void* const* addresses, int32_t bufferNum, const void* attribute) {
+    int32_t ret = HOOK_CONTINUE(sceVideoOutRegisterBuffers, int32_t (*)(int32_t, int32_t, void* const*, int32_t, const void*),
+                                handle, startIndex, addresses, bufferNum, attribute);
+    if (ret == 0 && attribute && addresses) {
+        const TurboVideoAttr* a = (const TurboVideoAttr*)attribute;
+        g_fbStart = startIndex;
+        g_fbCount = bufferNum > MAX_FB ? MAX_FB : bufferNum;
+        for (int i = 0; i < g_fbCount; i++) g_fb[i] = addresses[i];
+        g_fbW = a->width; g_fbH = a->height; g_fbPitch = a->pitchInPixel;
+        g_fbTiling = a->tilingMode; g_fbFormat = a->pixelFormat;
+        notify_raw("[MOD draw] buffers=%d %ux%u pitch=%u tiling=%d fmt=0x%x",
+                   g_fbCount, g_fbW, g_fbH, g_fbPitch, g_fbTiling, g_fbFormat);
+    }
+    return ret;
+}
+
+int32_t sceVideoOutSubmitFlip_hook(int32_t handle, int32_t bufferIndex, uint32_t flipMode, int64_t flipArg) {
+    if (!g_flipSeen) {
+        g_flipSeen = true;
+        notify_raw("[MOD draw] SubmitFlip is used");
+    }
+    if (g_menuOpen) {
+        int idx = bufferIndex - g_fbStart;
+        if (idx >= 0 && idx < g_fbCount) draw_menu(g_fb[idx]);
+    }
+    return HOOK_CONTINUE(sceVideoOutSubmitFlip, int32_t (*)(int32_t, int32_t, uint32_t, int64_t),
+                         handle, bufferIndex, flipMode, flipArg);
+}
+
 // ---------------------------------------------------------------
 // プラグインの読み込み / 解除
 // ---------------------------------------------------------------
@@ -386,6 +523,8 @@ s32 attr_public plugin_load(s32 argc, const char* argv[]) {
 
     HOOK32(scePadRead);
     HOOK32(scePadReadState);
+    HOOK32(sceVideoOutRegisterBuffers);
+    HOOK32(sceVideoOutSubmitFlip);
 
     return 0;
 }
@@ -394,6 +533,8 @@ s32 attr_public plugin_unload(s32 argc, const char* argv[]) {
     final_printf("[GoldHEN] <%s\\Ver.0x%08x> %s\n", g_pluginName, g_pluginVersion, __func__);
     UNHOOK(scePadRead);
     UNHOOK(scePadReadState);
+    UNHOOK(sceVideoOutRegisterBuffers);
+    UNHOOK(sceVideoOutSubmitFlip);
 
     Patcher_Destroy(scePadReadExtPatcher);
     Patcher_Destroy(scePadReadStateExtPatcher);
