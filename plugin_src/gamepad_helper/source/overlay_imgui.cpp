@@ -6,6 +6,14 @@
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
+
+// ImGui が localtime_r を参照するが、PS4の libc には無いので、空の代わりを用意する
+extern "C" struct tm* localtime_r(const time_t* t, struct tm* out) {
+    (void)t;
+    if (out) memset(out, 0, sizeof(*out));
+    return out;
+}
 
 #define PANEL_W 560
 #define PANEL_H 420
