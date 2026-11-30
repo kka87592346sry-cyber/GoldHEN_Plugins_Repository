@@ -15,6 +15,7 @@ static uint32_t* g_buf = 0;                 // パネル用の描画バッファ
 static int       g_W = PANEL_W, g_H = PANEL_H;
 static unsigned char* g_tex = 0;            // フォント画像 (アルファのみ)
 static int       g_texW = 0, g_texH = 0;
+static int       g_texBpp = 1;              // 1=アルファのみ 4=RGBA
 
 static inline int   imin(int a, int b) { return a < b ? a : b; }
 static inline int   imax(int a, int b) { return a > b ? a : b; }
@@ -28,8 +29,16 @@ static void overlay_init(void) {
     io.IniFilename = NULL;
     io.LogFilename = NULL;
     io.DeltaTime = 1.0f / 60.0f;
+#if IMGUI_VERSION_NUM >= 19200
+    // ImGui 1.92 以降: フォント画像はバックエンドが受け取る方式
+    io.BackendFlags |= ImGuiBackendFlags_RendererHasTextures;
+    io.BackendFlags |= ImGuiBackendFlags_RendererHasVtxOffset;
+    ImGui::GetStyle().FontScaleMain = 2.0f;            // 小さい文字を2倍にする
+#else
     io.FontGlobalScale = 2.0f;                         // 小さい文字を2倍にする
     io.Fonts->GetTexDataAsAlpha8(&g_tex, &g_texW, &g_texH);
+    g_texBpp = 1;
+#endif
 
     ImGui::StyleColorsDark();
     ImGuiStyle& st = ImGui::GetStyle();
@@ -72,7 +81,7 @@ static void draw_tri(const ImDrawVert* a, const ImDrawVert* b, const ImDrawVert*
             float v = a->uv.y * w0 + b->uv.y * w1 + c->uv.y * w2;
             int tx = imin(imax((int)(u * g_texW), 0), g_texW - 1);
             int ty = imin(imax((int)(v * g_texH), 0), g_texH - 1);
-            float ta = g_tex[ty * g_texW + tx] / 255.0f;
+            float ta = g_tex[(ty * g_texW + tx) * g_texBpp + (g_texBpp == 4 ? 3 : 0)] / 255.0f;
 
             float sa = (al / 255.0f) * ta;
             if (sa <= 0.0f) continue;
@@ -89,11 +98,39 @@ static void draw_tri(const ImDrawVert* a, const ImDrawVert* b, const ImDrawVert*
 }
 
 static void render_draw_data(ImDrawData* dd) {
-    for (int n = 0; n < dd->CmdListsCount; n++) {
+#if IMGUI_VERSION_NUM >= 19200
+    // フォント画像の作成・更新の依頼に答える (CPU描画なので、画像はそのまま読む)
+    if (dd->Textures) {
+        for (int i = 0; i < dd->Textures->Size; i++) {
+            ImTextureData* t = (*dd->Textures)[i];
+            if (t->Status == ImTextureStatus_WantCreate) {
+                t->SetTexID((ImTextureID)(intptr_t)t);
+                t->SetStatus(ImTextureStatus_OK);
+            } else if (t->Status == ImTextureStatus_WantUpdates) {
+                t->SetStatus(ImTextureStatus_OK);
+            } else if (t->Status == ImTextureStatus_WantDestroy && t->UnusedFrames > 0) {
+                t->SetTexID(ImTextureID_Invalid);
+                t->SetStatus(ImTextureStatus_Destroyed);
+            }
+        }
+    }
+    const int listCount = dd->CmdLists.Size;
+#else
+    const int listCount = dd->CmdListsCount;
+#endif
+    for (int n = 0; n < listCount; n++) {
         const ImDrawList* list = dd->CmdLists[n];
         for (int ci = 0; ci < list->CmdBuffer.Size; ci++) {
             const ImDrawCmd* cmd = &list->CmdBuffer[ci];
             if (cmd->UserCallback) continue;
+#if IMGUI_VERSION_NUM >= 19200
+            ImTextureData* t = (ImTextureData*)(intptr_t)cmd->GetTexID();
+            if (!t || !t->Pixels) continue;
+            g_tex = (unsigned char*)t->Pixels;
+            g_texW = t->Width;
+            g_texH = t->Height;
+            g_texBpp = t->BytesPerPixel;
+#endif
             const ImDrawVert* vtx = list->VtxBuffer.Data + cmd->VtxOffset;
             const ImDrawIdx*  idx = list->IdxBuffer.Data + cmd->IdxOffset;
             for (unsigned int i = 0; i + 2 < cmd->ElemCount; i += 3) {
